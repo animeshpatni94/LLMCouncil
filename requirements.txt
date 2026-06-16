@@ -1,0 +1,9 @@
+# LLM Council — Python dependencies
+# Python 3.10+ recommended (code is written to also run on 3.9).
+
+openai>=1.30.0        # OpenAI-compatible client (Groq, via its OpenAI-compatible endpoint)
+streamlit>=1.32.0     # web UI
+ddgs                  # free DuckDuckGo web search — import: `from ddgs import DDGS`
+matplotlib>=3.7.0     # eval charts
+
+# Standard library used (no install needed): sqlite3, urllib, json, concurrent.futures, dataclasses

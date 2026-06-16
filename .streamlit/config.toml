@@ -1,0 +1,15 @@
+# Streamlit theme — a clean, neutral, product-like palette.
+# Tweak primaryColor to re-brand the whole app in one line.
+[theme]
+base = "light"
+primaryColor = "#4f46e5"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f5f6f8"
+textColor = "#1f2937"
+font = "sans serif"
+
+[client]
+showErrorDetails = true
+
+[browser]
+gatherUsageStats = false

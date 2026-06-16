@@ -1,0 +1,26 @@
+# secrets — NEVER commit API keys
+.streamlit/secrets.toml
+.env
+
+# data / artifacts
+*.db
+*.sqlite
+*.sqlite3
+council.db
+# SQLite WAL / shared-memory sidecar files (transient)
+*.db-shm
+*.db-wal
+*.db-journal
+eval_results/
+*.png
+data/gsm8k_test.jsonl
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# local editor / tooling config (machine-specific)
+.claude/settings.local.json
