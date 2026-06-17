@@ -159,6 +159,8 @@ def inject_css():
         @keyframes scaleIn{ from{opacity:0; transform:scale(.97)} to{opacity:1; transform:none} }
         @keyframes shimmer{ from{background-position:-150% 0} to{background-position:150% 0} }
         @keyframes pulseDot{ 0%{box-shadow:0 0 0 0 rgba(18,183,106,.45)} 70%{box-shadow:0 0 0 6px rgba(18,183,106,0)} 100%{box-shadow:0 0 0 0 rgba(18,183,106,0)} }
+        @keyframes subtleGlow{ 0%,100%{box-shadow:var(--sh-sm), 0 0 8px rgba(79,70,229,.08)}
+            50%{box-shadow:var(--sh-sm), 0 0 16px rgba(79,70,229,.12)} }
 
         /* ============================ SIDEBAR ============================ */
         [data-testid="stSidebar"]{ background:var(--surface-2); border-right:1px solid var(--border); }
@@ -237,14 +239,35 @@ def inject_css():
         [data-testid="stChatInput"]{
             border-radius:var(--r-lg) !important; border:1px solid var(--border-2) !important;
             background:var(--surface) !important; box-shadow:var(--sh-sm);
-            transition:border-color var(--dur-2) var(--eo), box-shadow var(--dur-2) var(--eo);
+            transition:border-color var(--dur-2) var(--eo), box-shadow var(--dur-2) var(--eo),
+                       background-color var(--dur-2) var(--eo);
         }
         [data-testid="stChatInput"]:focus-within{ border-color:var(--accent) !important;
             box-shadow:var(--sh-md), 0 0 0 4px var(--accent-bg) !important; }
+        /* Highlight chat input when conversation is active — guides followup awareness */
+        body.has-conversation [data-testid="stChatInput"]{
+            border-color:var(--accent-border) !important; background:var(--accent-bg-2) !important;
+            animation:subtleGlow 3s var(--eio) infinite;
+        }
         [data-testid="stChatInputSubmitButton"]{ color:var(--accent) !important;
             transition:transform var(--dur-1) var(--eo); }
         [data-testid="stChatInputSubmitButton"]:hover{ transform:scale(1.12); }
         [data-testid="stChatInputSubmitButton"]:active{ transform:scale(.92); }
+
+        /* Conversation status banner — prominent cue for followups */
+        .convo-banner{ display:flex; align-items:center; justify-content:space-between; gap:16px;
+            background:linear-gradient(135deg, var(--accent-bg-2) 0%, var(--surface) 100%);
+            border:1px solid var(--accent-border); border-radius:var(--r-md);
+            padding:12px 16px; margin-bottom:16px;
+            animation:fadeUp var(--dur-3) var(--eo) both;
+            box-shadow:0 0 0 1px var(--accent-border), var(--sh-xs);
+        }
+        .convo-banner-left{ display:flex; align-items:center; gap:10px; flex:1; }
+        .convo-badge{ font-size:10px; font-weight:700; text-transform:uppercase; letter-spacing:.5px;
+            color:var(--accent); background:white; padding:3px 8px; border-radius:var(--pill);
+            flex:none; }
+        .convo-text{ font-size:13px; color:var(--ink-2); font-weight:500; }
+        .convo-text b{ color:var(--ink); font-weight:600; }
 
         /* ============================ TABS ============================ */
         [data-testid="stTabs"] button[role="tab"]{
@@ -305,6 +328,9 @@ def inject_css():
             line-height:1.5; box-shadow:var(--sh-xs); animation:fadeUp var(--dur-3) var(--eo) both; }
         .q-card .q-eyebrow{ font-size:10.5px; font-weight:700; text-transform:uppercase; letter-spacing:.6px;
             color:var(--ink-3); margin-bottom:4px; }
+        /* prior-turn (followup) question card — muted vs the active question, with an accent eyebrow */
+        .q-card.q-followup{ border-left-color:var(--border-strong); background:var(--surface-2); }
+        .q-card.q-followup .q-eyebrow{ color:var(--accent); }
 
         /* borda ranking chips */
         .rank-row{ display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:2px 0 4px; }
@@ -354,6 +380,10 @@ def inject_css():
         .cc-btn:hover{ background:#0958a8; transform:translateY(-2px);
             box-shadow:0 2px 4px rgba(10,102,194,.3), 0 14px 26px rgba(10,102,194,.3); }
         .cc-btn:active{ transform:scale(.98); }
+        /* specific rate-limit reason shown inside the contact card (e.g. 'Daily quota reached…') */
+        .cc-note{ max-width:540px; margin:-6px auto 20px; padding:10px 14px; font-size:12.5px;
+            line-height:1.55; color:var(--ink-2); background:var(--surface-2);
+            border:1px solid var(--border-2); border-radius:var(--r-md); text-align:left; }
 
         /* ============================ AI DISCLAIMER ============================ */
         .ai-note{ display:flex; align-items:flex-start; gap:9px; margin:0 2px 20px;
@@ -384,7 +414,7 @@ def inject_css():
     )
 
 
-def render_contact_card(container, kind: str = "rate_limit"):
+def render_contact_card(container, kind: str = "rate_limit", note: str = ""):
     if kind == "unavailable":
         title = "The council is offline right now"
         body = ("It isn't connected to an active model key at the moment. Please check back "
@@ -393,13 +423,14 @@ def render_contact_card(container, kind: str = "rate_limit"):
         title = "You've reached the shared usage limit"
         body = ("This app runs on a shared Groq free-tier key that's temporarily rate-limited. "
                 "For higher limits or your own dedicated deployment, let's connect.")
+    note_html = ('<div class="cc-note">%s</div>' % _esc(note)) if note else ""
     with container:
         st.markdown(
             '<div class="contact-card"><div class="cc-ic">%s</div>'
-            '<div class="cc-title">%s</div><div class="cc-body">%s</div>'
+            '<div class="cc-title">%s</div><div class="cc-body">%s</div>%s'
             '<a class="cc-btn" href="%s" target="_blank" rel="noopener">%s'
             '<span>Connect with %s</span></a></div>'
-            % (CLOCK_SVG, title, body, CONTACT_LINKEDIN, LINKEDIN_SVG, CONTACT_NAME),
+            % (CLOCK_SVG, title, body, note_html, CONTACT_LINKEDIN, LINKEDIN_SVG, CONTACT_NAME),
             unsafe_allow_html=True,
         )
 
@@ -491,10 +522,13 @@ def render_stage1(container, view: dict):
             with st.expander("%s   ·   %s   ·   %s" % (a.get("label"), a.get("family"), meta), expanded=False):
                 if ok:
                     st.markdown(a.get("answer") or "_(empty)_")
-                elif council.is_rate_limit_error(a.get("error")):
-                    st.warning("Rate-limited (shared key).")
                 else:
-                    st.error(a.get("error") or "failed")
+                    info = council.rate_limit_detail(a.get("error"))
+                    if info:
+                        msg = "**%s.** %s" % (info["summary"], info["detail"])
+                        (st.error if info["scope"] == "day" else st.warning)(msg)
+                    else:
+                        st.error(a.get("error") or "failed")
 
 
 def _esc(s) -> str:
@@ -547,6 +581,20 @@ def render_metrics(container, view: dict):
         c2.metric("Stage-1 failures", sum(1 for a in s1 if not a.get("ok")))
         c3.metric("Stage-2 parse fails", "%d / %d" % (pf, len(s2)) if s2 else "0 / 0")
         c4.metric("Stage-1 tokens", total_tok)
+
+
+def render_turn_compact(view: dict):
+    """A prior conversation turn, shown compactly: the question and the final answer only, with the
+    full stage breakdown (search, Stage 1/2, metrics) tucked behind an expander. Keeps a multi-turn
+    followup thread readable instead of repeating the whole council machinery for every past turn."""
+    st.markdown('<div class="q-card q-followup"><div class="q-eyebrow">Question</div>%s</div>'
+                % _esc(view["question"]), unsafe_allow_html=True)
+    render_final(st.container(), view)  # reuses the chairman card / rate-limit handling
+    with st.expander("Show council details · stages, ranking, metrics", expanded=False):
+        render_search(st.container(), view)
+        render_stage1(st.container(), view)
+        render_stage2(st.container(), view)
+        render_metrics(st.container(), view)
 
 
 def render_view(view: dict):
@@ -605,8 +653,13 @@ def stream_run(question: str, council_keys, chairman_key, use_search, preset, hi
             s1 = view["stage1"]
             if s1 and not any(a.get("ok") for a in s1) and \
                     all(council.is_rate_limit_error(a.get("error")) for a in s1):
+                details = [council.rate_limit_detail(a.get("error")) for a in s1]
+                # Prefer a daily-quota explanation (the actionable one) if any member hit it.
+                pick = next((d for d in details if d and d["scope"] == "day"),
+                            next((d for d in details if d), None))
+                note = ("%s. %s" % (pick["summary"], pick["detail"])) if pick else ""
                 status.update(label="Shared usage limit reached.", state="error", expanded=False)
-                render_contact_card(final_ph.container(), "rate_limit")
+                render_contact_card(final_ph.container(), "rate_limit", note=note)
                 return None
         elif t == "stage2_start":
             status.update(label="Stage 2 · anonymized peer review…")
@@ -667,9 +720,6 @@ with st.sidebar:
                                 "prompt. Best for current/factual questions; off by default.")
 
     st.markdown('<div class="sec-label">About</div>', unsafe_allow_html=True)
-    families = sorted({MODELS[k]["family"] for k in council_keys}) if council_keys else []
-    st.caption("Lineage diversity: **%d** distinct famil%s — %s" %
-               (len(families), "y" if len(families) == 1 else "ies", ", ".join(families) or "—"))
     service_ready = not council.missing_keys(list(council_keys) + ([chairman_key] if chairman_key else []))
     st.markdown('<div class="svc"><span class="dot %s"></span>Service %s</div>' %
                 ("dot-on" if service_ready else "dot-off", "online" if service_ready else "offline"),
@@ -681,9 +731,7 @@ with st.sidebar:
 # =============================================================================================
 st.markdown(
     '<div class="app-header"><div class="brand">%s</div>'
-    '<div><div class="app-title">LLM Council <span class="badge">diversity experiment</span></div>'
-    '<div class="app-sub">Diverse open-weight models answer, peer-review each other anonymously, '
-    'and a chairman synthesizes one final answer — every stage visible and measurable.</div></div></div>'
+    '<div><div class="app-title">LLM Council <span class="badge">diversity experiment</span></div></div></div>'
     % BRAND_SVG,
     unsafe_allow_html=True,
 )
@@ -698,20 +746,39 @@ with tab_council:
     # The conversation thread for this session: a list of {"question", "view"} turns.
     convo = st.session_state.setdefault("conversation", [])
 
+    # Set class on body to highlight chat input when there's conversation history
     if convo:
-        hc1, hc2 = st.columns([5, 1])
-        hc1.caption("Conversation · %d turn%s — follow-ups use the thread below as context."
-                    % (len(convo), "" if len(convo) == 1 else "s"))
-        if hc2.button("New chat", use_container_width=True, help="Clear the conversation context"):
+        st.markdown(
+            '<script>document.body.classList.add("has-conversation")</script>',
+            unsafe_allow_html=True
+        )
+        st.markdown(
+            '<div class="convo-banner"><div class="convo-banner-left">'
+            '<span class="convo-badge">Conversation</span>'
+            '<div class="convo-text"><b>%d turn%s</b> — ask a followup below to continue this thread</div>'
+            '</div></div>'
+            % (len(convo), "" if len(convo) == 1 else "s"),
+            unsafe_allow_html=True,
+        )
+        if st.button("Clear context", key="new_chat_btn", help="Start a new conversation", use_container_width=False):
             st.session_state["conversation"] = []
             st.rerun()
+    else:
+        st.markdown(
+            '<script>document.body.classList.remove("has-conversation")</script>',
+            unsafe_allow_html=True
+        )
 
-    typed = st.chat_input("Ask the council…  (follow-ups continue this conversation)")
+    typed = st.chat_input("Ask the council…")
     question = typed or st.session_state.pop("example_q", None)
 
     # Render the conversation so far (oldest first); the live run for a new question appends below.
-    for turn in convo:
-        render_view(turn["view"])
+    # Older turns render compactly (answer + details-on-demand); the latest keeps the full view.
+    for i, turn in enumerate(convo):
+        if i == len(convo) - 1:
+            render_view(turn["view"])
+        else:
+            render_turn_compact(turn["view"])
         st.divider()
 
     if question:

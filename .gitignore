@@ -24,3 +24,6 @@ venv/
 
 # local editor / tooling config (machine-specific)
 .claude/settings.local.json
+
+# macOS junk
+.DS_Store

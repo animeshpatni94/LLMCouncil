@@ -40,7 +40,8 @@ Groq deprecates model IDs **frequently**. Verified against
 |---|---|
 | `llama-3.3-70b-versatile`, `llama-3.1-8b-instant` | ✅ active |
 | `openai/gpt-oss-120b`, `openai/gpt-oss-20b` | ✅ active |
-| `qwen/qwen3-32b` | ✅ active |
+| `qwen/qwen3.6-27b` | ✅ active (**newest Qwen — used by `diverse`**) |
+| `qwen/qwen3-32b` | ✅ active (older Qwen; kept for back-compat) |
 | `meta-llama/llama-4-scout-17b-16e-instruct` | ✅ active |
 | `moonshotai/kimi-k2-instruct` / `…-0905` | ❌ **deprecated** (10/10/25, 04/15/26) |
 | `deepseek-r1-distill-llama-70b` | ❌ **deprecated** (10/02/25) |
@@ -57,7 +58,7 @@ of truth is the `MODELS` dict at the top of `council.py`; edit it there.
 
 | Preset | Members | Lineages | Keys needed |
 |---|---|---|---|
-| **`diverse`** (default) | GPT-OSS 120B · Qwen3 32B · Llama 3.3 70B | 3 distinct | `GROQ_API_KEY` only |
+| **`diverse`** (default) | GPT-OSS 120B · Qwen3.6 27B · Llama 3.3 70B | 3 distinct | `GROQ_API_KEY` only |
 | **`homogeneous`** (control) | Llama 3.3 70B · Llama 3.1 8B · Llama 4 Scout | 1 (all Meta) | `GROQ_API_KEY` only |
 
 `diverse` and `homogeneous` are deliberately the **same size and both Groq-only**, so the only
@@ -70,7 +71,7 @@ variable that differs between them is **lineage diversity** — that is the expe
 ```mermaid
 flowchart TD
     Q(["User question"]) --> WS{"Web search<br/>enabled?"}
-    WS -- yes --> SR[("DuckDuckGo<br/>top-5 results")]
+    WS -- yes --> SR[("Web search<br/>+ page fetch")]
     WS -- no --> CTX
     SR --> CTX["Shared context<br/>(same results for every member)"]
 
@@ -98,8 +99,9 @@ flowchart TD
 ```
 
 1. **Stage 1 — Independent answers.** Every council model answers in parallel; no model sees
-   another's answer. If web search is on, the *same* top-5 results are injected into every
-   member's prompt (fair: we test the council mechanism, not who searched better).
+   another's answer. If web search is on, the *same* grounding context (top-5 results plus the
+   fetched page excerpts) is injected into every member's prompt (fair: we test the council
+   mechanism, not who searched better).
 2. **Stage 2 — Anonymized peer review.** Stage-1 answers are relabeled `Response A/B/C…` with
    all identity stripped (a model can't tell which response is its own). Each model ranks them on
    accuracy, reasoning, and completeness and must end with `FINAL RANKING: B > A > C`. Rankings
@@ -157,6 +159,21 @@ key. Three options:
 API key**. If a search fails (no results / network error), the council proceeds **ungrounded** and
 logs it — searching never blocks a run.
 
+The grounding pipeline is more than a raw snippet dump:
+
+1. **Query rewrite** — a small fast model (`llama-3.1-8b`) distills the question into a keyword
+   search query (full sentences make scraped engines return junk, e.g. "Country - Wikipedia").
+2. **Multi-backend search** — tries Google → Bing → DuckDuckGo and takes the first that returns
+   results, so one rate-limited backend doesn't zero out the run.
+3. **Page-content fetch** — the top `FETCH_TOP_N` results are fetched (`requests` + `lxml`) and the
+   query-relevant paragraphs are extracted, because *snippets often omit the actual fact*. Failures
+   (timeouts, non-HTML) fall back to the snippet.
+4. **Dated, authoritative context** — the context block states today's date and instructs the
+   council (and the chairman, which also receives it) to treat the results as current and **not**
+   refuse on the basis of a training cutoff.
+
+All of this is tunable via the `SEARCH_RESULTS` / `FETCH_*` constants in `council.py`.
+
 ---
 
 ## Using the web app
@@ -168,7 +185,16 @@ logs it — searching never blocks a run.
   per-model as they finish (expandable, with latency + token counts); the Stage-2 ranking table
   and combined Borda ranking build up; the **parse-failure rate per model** is surfaced; and the
   chairman's final answer is **pinned at the top** once ready.
+- **Multi-turn conversation:** the Council tab is a **thread** — follow-up questions ("why?",
+  "compare that to X") are answered with the prior turns as context (each prior question + the
+  council's final answer is fed back into Stage 1 and the chairman). Click **New chat** to clear
+  the context and start fresh. Answers are written to be **detailed and well-structured** (direct
+  answer first, then reasoning, nuances and examples).
 - **History tab:** every run is saved to SQLite; click any past run to see full detail.
+
+> The detailed answers + multi-turn context use more tokens per run, so on Groq's free tier you
+> may hit the per-minute token limit sooner (the app retries automatically). Lower
+> `ANSWER_MAX_TOKENS` / `CHAIR_MAX_TOKENS` / `HISTORY_MAX_TURNS` in `council.py` if you hit it often.
 
 ---
 

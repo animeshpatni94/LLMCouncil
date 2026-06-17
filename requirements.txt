@@ -4,6 +4,8 @@
 openai>=1.30.0        # OpenAI-compatible client (Groq, via its OpenAI-compatible endpoint)
 streamlit>=1.32.0     # web UI
 ddgs                  # free DuckDuckGo web search — import: `from ddgs import DDGS`
+requests>=2.31.0      # fetch top result pages for richer grounding than snippets
+lxml>=5.0.0           # extract readable text from those fetched pages
 matplotlib>=3.7.0     # eval charts
 
 # Standard library used (no install needed): sqlite3, urllib, json, concurrent.futures, dataclasses

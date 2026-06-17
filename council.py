@@ -66,8 +66,8 @@ except Exception as _e:  # pragma: no cover - exercised only when openai isn't i
 #
 # Verified on 2026-06-16:
 #   ACTIVE on Groq : llama-3.3-70b-versatile, llama-3.1-8b-instant, openai/gpt-oss-120b,
-#                    openai/gpt-oss-20b, qwen/qwen3-32b, meta-llama/llama-4-scout-17b-16e-instruct,
-#                    groq/compound, groq/compound-mini
+#                    openai/gpt-oss-20b, qwen/qwen3.6-27b (newest Qwen), qwen/qwen3-32b,
+#                    meta-llama/llama-4-scout-17b-16e-instruct, groq/compound, groq/compound-mini
 #   DEAD on Groq   : moonshotai/kimi-k2-instruct (10/10/25), moonshotai/kimi-k2-instruct-0905
 #                    (04/15/26), deepseek-r1-distill-llama-70b (10/02/25), qwen-qwq-32b,
 #                    gemma2-9b-it, llama-3.1-70b-versatile, llama-4-maverick  -> these now ERROR.
@@ -93,6 +93,8 @@ MODELS: Dict[str, Dict[str, str]] = {
                      "label": "GPT-OSS 120B", "family": "OpenAI"},
     "gpt-oss-20b":  {"provider": "groq", "model": "openai/gpt-oss-20b",
                      "label": "GPT-OSS 20B", "family": "OpenAI"},
+    "qwen3.6-27b":  {"provider": "groq", "model": "qwen/qwen3.6-27b",
+                     "label": "Qwen3.6 27B", "family": "Alibaba Qwen"},
     "qwen3-32b":    {"provider": "groq", "model": "qwen/qwen3-32b",
                      "label": "Qwen3 32B", "family": "Alibaba Qwen"},
     "llama-3.3-70b": {"provider": "groq", "model": "llama-3.3-70b-versatile",
@@ -107,36 +109,87 @@ MODELS: Dict[str, Dict[str, str]] = {
 # `diverse` and `homogeneous` are the SAME SIZE and both Groq-only, so the only variable that
 # differs between them is lineage diversity — that is precisely the experiment.
 PRESETS: Dict[str, List[str]] = {
-    # Default. 3 distinct lineages, runs with only GROQ_API_KEY.
-    "diverse": ["gpt-oss-120b", "qwen3-32b", "llama-3.3-70b"],
+    # Default. 3 distinct lineages, runs with only GROQ_API_KEY. NOTE: uses llama-3.1-8b (not the
+    # 70B) for Meta — the 70B's free-tier DAILY token quota (100k TPD) is small and is the first
+    # thing to exhaust during a session; the 8B keeps the council usable on the free tier.
+    "diverse": ["gpt-oss-120b", "qwen3.6-27b", "llama-3.1-8b"],
 
     # Control for the diversity experiment: 3 Meta-Llama variants (one lineage), Groq-only.
-    "homogeneous": ["llama-3.3-70b", "llama-3.1-8b", "llama-4-scout"],
+    "homogeneous": ["llama-3.1-8b", "llama-4-scout", "llama-3.3-70b"],
 }
 
 DEFAULT_PRESET = "diverse"
-CHAIRMAN_KEY = "llama-3.3-70b"   # capability anchor; configurable in the UI / eval.
+# Chairman is llama-4-scout: it is NOT a default council member, so it has its own per-model token
+# bucket (members each do Stage-1 + Stage-2 = 2 calls; the chairman does only Stage-3). It is an
+# instruct model (no <think> reasoning), so its answer fits inside the tight free-tier token cap
+# below instead of being eaten by reasoning. Override in the UI / eval for a stronger anchor.
+CHAIRMAN_KEY = "llama-4-scout"
 
 # ---- Generation + reliability knobs (all configurable) ----
-MAX_CONCURRENCY = 4        # concurrent API calls; keep small for Groq free tier
+MAX_CONCURRENCY = 2        # concurrent API calls; small so we don't blow the per-minute token cap
 MAX_RETRIES = 6            # per call, on 429 / 5xx / timeout
 BACKOFF_BASE = 1.5         # seconds; sleep = BACKOFF_BASE * 2**attempt (capped), + jitter
 BACKOFF_CAP = 45.0
+MAX_RETRY_AFTER = 75.0     # honor Groq's Retry-After up to this many seconds; a LONGER wait means a
+                           # per-DAY quota (TPD) that won't clear this session — fail fast instead of
+                           # sleeping the ~1.5h Groq asks for. See call_model.
 REQUEST_TIMEOUT = 120      # seconds per request
 TEMPERATURE = 0.3
-ANSWER_MAX_TOKENS = 2048   # Stage 1 / single-model answers (room for reasoning models)
-REVIEW_MAX_TOKENS = 2048   # Stage 2 reviews
-CHAIR_MAX_TOKENS = 2048    # Stage 3 synthesis
-SEARCH_RESULTS = 5         # web-search results to inject as shared context
+# Token caps are deliberately tight for Groq's free tier (~8k tokens/min PER model): prompt+
+# completion of a single request must fit well under that ceiling or the call can NEVER succeed
+# (you'd see 'Requested 9269 > Limit 8000'). Raise these on a paid/Dev tier for longer answers.
+ANSWER_MAX_TOKENS = 1536   # Stage 1 / single-model answers
+REVIEW_MAX_TOKENS = 1536   # Stage 2 reviews. MUST leave room for reasoning models (Qwen3, gpt-oss)
+                           # to finish thinking AND emit the 'FINAL RANKING:' line — too tight (e.g.
+                           # 768) truncates them mid-thought, the ranking never appears, and the
+                           # review is scored a parse failure. The Stage-2 prompt is small (~2.3k),
+                           # so 1536 completion still keeps the whole call (~3.8k) under 8k/min.
+CHAIR_MAX_TOKENS = 1536    # Stage 3 synthesis
+HISTORY_MAX_TURNS = 6      # prior conversation turns fed back in as context
+HISTORY_ANSWER_CHARS = 1500  # truncate each prior answer to this many chars in the prompt
+ANSWER_CONTEXT_CHARS = 2800  # cap each Stage-1 answer's text (~700 tok) when it's fed BACK into the
+                             # Stage-2 reviews and Stage-3 chairman prompt. Bounds those prompts
+                             # under the 8k tokens/min cap regardless of how long an answer ran —
+                             # without this the chairman worst case (~8.2k) could exceed the ceiling.
+REVIEW_CONTEXT_CHARS = 1200  # likewise cap each peer review (~300 tok) when fed into the chairman
+                             # prompt. Reasoning models emit long reviews; the chairman already gets
+                             # the parsed Borda ranking separately, so the raw critique only needs a
+                             # gist. Keeps the chairman call under 8k/min even with REVIEW_MAX_TOKENS up.
+SEARCH_RESULTS = 5         # web-search results (snippets) to inject as shared context — cheap
+FETCH_PAGES = True         # ON, but LEAN (see FETCH_TOP_N / FETCH_PAGE_CHARS): snippets often omit
+                           # the actual numbers (a rate-limit / price TABLE), so we fetch the top
+                           # result's page text to recover them. Kept small to stay under the
+                           # free-tier 8k tokens/min cap — see the budget note below.
+FETCH_TOP_N = 1            # fetch ONLY the top result's page (was 3). One page, not three.
+FETCH_PAGE_CHARS = 1200    # ~300 tokens of extracted text — enough for a small table, small enough
+                           # that the search context stays well under the per-minute token cap.
+                           # Budget: ~200 (preamble) + ~400 (5 snippets) + ~300 (1 page) ≈ 900 tok
+                           # of shared context, added to a ~400-tok system prompt + 1024 answer cap
+                           # => ~2.3k per Stage-1 call, comfortably below 8k/min. Raise on Dev tier.
+FETCH_TIMEOUT = 8          # seconds per page fetch
 
 # =============================================================================================
 # Prompts
 # =============================================================================================
 STAGE1_SYSTEM = (
-    "You are an expert member of an advisory council. Answer the user's question as accurately, "
-    "completely, and clearly as you can. Show the key reasoning steps that lead to your answer. "
+    "You are an expert member of an advisory council. Answer the user's question accurately and at "
+    "the depth the question warrants. Match length to complexity: answer simple or factual "
+    "questions directly in a sentence or two with no headings; for complex or open-ended "
+    "questions, go in depth — explain the key reasoning and cover the important aspects, nuances, "
+    "trade-offs, caveats and examples, organized with short headings or bullet points. Be "
+    "comprehensive but never padded, and do not impose structure a short answer does not need. "
     "Do NOT mention your own name, model, version, or developer/lab. "
-    "End your response with a final line of the exact form 'Final answer: <answer>'."
+    "Earlier conversation turns may precede the question; use them as context and treat follow-up "
+    "questions (e.g. 'why?', 'and the second one?') as continuations of that conversation. "
+    "If current web-search context is provided, use it as your up-to-date source WHEN it is "
+    "relevant: when the results address the question, answer from them and do not refuse or hedge "
+    "on the basis of a training knowledge cutoff. Judge relevance first — search is imperfect and "
+    "may return off-topic pages (a different subject that merely shares a word); if the results do "
+    "not actually address THIS question, IGNORE them and answer from your own knowledge, or state "
+    "plainly what you cannot determine. Never fabricate an answer out of unrelated results and "
+    "never pad with details from results that do not fit the question. "
+    "If the question is mathematical or has a single short, factual answer, end with a final line "
+    "of the exact form 'Final answer: <answer>'."
 )
 
 STAGE2_SYSTEM = (
@@ -147,10 +200,28 @@ STAGE2_SYSTEM = (
 
 CHAIRMAN_SYSTEM = (
     "You are the Chairman of an advisory council. Using the members' independent answers and their "
-    "anonymous peer rankings, synthesize a single, definitive, well-reasoned final answer to the "
-    "user's question. Resolve disagreements with your own judgment and prefer better-supported "
-    "claims. Produce ONE coherent answer — do not merely list the responses. If the question is "
-    "mathematical, end with a clear 'Final answer: <answer>' line."
+    "anonymous peer rankings, produce the single best, well-reasoned answer to the user's "
+    "question, resolving disagreements with your own judgment and preferring better-supported "
+    "claims. "
+    "CRUCIAL: write the answer DIRECTLY to the user, as if you are answering them yourself. Do NOT "
+    "mention the council, the members, the responses, 'Response A/B/C', the peer rankings, or the "
+    "fact that you are synthesizing or comparing answers. The user must see only the answer "
+    "itself — never the deliberation behind it. Never start with phrases like 'Based on the "
+    "responses' or 'The best answer is'. "
+    "Match the depth to the question: answer simple or factual questions concisely; for complex or "
+    "open-ended questions, open with the direct answer, then develop it with the key reasoning, "
+    "important details, nuances/trade-offs and concrete examples, using short headings or bullets. "
+    "Be comprehensive but not padded, and do not impose structure a short answer does not need. "
+    "If earlier conversation turns are provided, use them as context so follow-up questions are "
+    "answered coherently as part of the same conversation. If current web-search context is "
+    "provided, use it as your up-to-date source when it is relevant: do not claim an event is in "
+    "the future or unknown when the context answers it; but if the results are off-topic and do "
+    "not address the question, ignore them rather than forcing the answer out of them. "
+    "Prefer accuracy over confidence: rely on claims the members agree on or that the evidence "
+    "supports; where they conflict on a fact or the evidence is thin, give the best-supported "
+    "answer and note the uncertainty rather than asserting a guess. Do NOT invent facts, numbers, "
+    "names, dates, or citations that are not supported by the answers or the provided context. "
+    "If the question is mathematical, end with a clear 'Final answer: <answer>' line."
 )
 
 
@@ -298,6 +369,41 @@ def is_rate_limit_error(text: Optional[str]) -> bool:
             or "too many requests" in t or "quota" in t)
 
 
+def rate_limit_detail(text: Optional[str]) -> Optional[Dict[str, str]]:
+    """Parse a Groq 429 error string into a short, plain-English explanation so the UI can show
+    WHY a model was limited (per-minute vs per-day) and when it recovers — no log-reading needed.
+
+    Returns None if `text` is not a rate-limit error, else a dict with:
+      scope   : "day" | "minute"   (drives error-vs-warning styling in the UI)
+      summary : e.g. "Daily free-tier quota reached (100,000 tokens/day)"
+      detail  : what the user should do / when it clears
+    """
+    if not is_rate_limit_error(text):
+        return None
+    t = text or ""
+    daily = bool(re.search(r"per[\s-]?day|\(TPD\)|\(RPD\)|tokens per day", t, re.I))
+    m_limit = re.search(r"Limit\s+(\d[\d,]*)", t, re.I)
+    limit = ""
+    if m_limit:
+        try:  # normalize "8000"/"8,000" -> "8,000" for readability
+            limit = "{:,}".format(int(m_limit.group(1).replace(",", "")))
+        except ValueError:
+            limit = m_limit.group(1)
+    m_retry = re.search(r"try again in ([0-9hm.]+s)", t, re.I)
+    retry = m_retry.group(1) if m_retry else ""
+    if daily:
+        summary = "Daily free-tier quota reached"
+        if limit:
+            summary += " (%s tokens/day)" % limit
+        detail = "Resets tomorrow — switch this model out in the sidebar, or try again then."
+        return {"scope": "day", "summary": summary, "detail": detail}
+    summary = "Per-minute rate limit reached"
+    if limit:
+        summary += " (%s tokens/min)" % limit
+    detail = ("Clears in ~%s — retry shortly." % retry) if retry else "Clears within a minute — retry shortly."
+    return {"scope": "minute", "summary": summary, "detail": detail}
+
+
 # =============================================================================================
 # Low-level model call with retry/backoff
 # =============================================================================================
@@ -308,6 +414,15 @@ def _is_retryable(e: Exception) -> bool:
     if status is None:
         status = getattr(getattr(e, "response", None), "status_code", None)
     return status in (408, 409, 425, 429, 500, 502, 503, 504)
+
+
+def _is_daily_limit(e: Exception) -> bool:
+    """True if a 429 is a per-DAY quota (TPD/RPD) rather than per-minute. A daily quota will not
+    recover within a session, and Groq returns a multi-hour Retry-After for it, so the pipeline
+    must stop retrying and record the failure instead of hanging."""
+    msg = str(getattr(e, "message", "") or e).lower()
+    return ("per day" in msg or "tokens per day" in msg
+            or "(tpd)" in msg or "(rpd)" in msg or "per-day" in msg)
 
 
 def _retry_after_seconds(e: Exception) -> Optional[float]:
@@ -376,6 +491,11 @@ def call_model(model_key: str, messages: List[Dict[str, str]],
             if not _is_retryable(e) or attempt == MAX_RETRIES - 1:
                 return CallResult("", False, dt, 0, 0, attempts=attempt + 1, error=last_err)
             ra = _retry_after_seconds(e)
+            # A per-day quota — or any Retry-After longer than we're willing to wait — won't clear
+            # within this session. Stop now and record it so the UI can say 'resets tomorrow',
+            # instead of blocking the whole run for the ~1.5h Groq asks for on a TPD rejection.
+            if _is_daily_limit(e) or (ra is not None and ra > MAX_RETRY_AFTER):
+                return CallResult("", False, dt, 0, 0, attempts=attempt + 1, error=last_err)
             sleep = ra if ra is not None else min(BACKOFF_CAP, BACKOFF_BASE * (2 ** attempt))
             sleep += random.uniform(0, 0.4 * max(sleep, 0.1))  # full-ish jitter
             log.warning("[%s] %s -> retry %d/%d in %.1fs", model_key, last_err,
@@ -402,11 +522,24 @@ def web_search(query: str, max_results: int = SEARCH_RESULTS) -> List[Dict[str, 
     q = (query or "").strip()
     if not q:
         return []
-    try:
-        rows = list(DDGS().text(q, max_results=max_results))
-    except Exception as e:
-        log.warning("web search failed (%s); proceeding without context.", e)
-        return []
+    # ddgs rotates flaky scraping backends; its default (DuckDuckGo) frequently returns
+    # nothing / gets rate-limited even when others work. Try a prioritized list and take
+    # the first backend that actually returns results, then fall back to the auto default.
+    rows: List[Dict[str, Any]] = []
+    for backend in ("google", "bing", "duckduckgo"):
+        try:
+            rows = list(DDGS().text(q, max_results=max_results, backend=backend))
+        except Exception as e:
+            log.warning("web search backend %r failed (%s).", backend, e)
+            rows = []
+        if rows:
+            break
+    if not rows:  # last resort: ddgs' auto-rotating default
+        try:
+            rows = list(DDGS().text(q, max_results=max_results))
+        except Exception as e:
+            log.warning("web search default backend failed (%s); proceeding without context.", e)
+            rows = []
 
     out: List[Dict[str, str]] = []
     for r in rows[:max_results]:
@@ -418,33 +551,230 @@ def web_search(query: str, max_results: int = SEARCH_RESULTS) -> List[Dict[str, 
     return out
 
 
+def search_query_for(question: str, model_key: str = "llama-3.1-8b",
+                     history: Optional[List[Dict[str, str]]] = None) -> str:
+    """Turn a natural-language question into a concise web-search query.
+
+    Scraped search backends do far better with keyword queries than full sentences (e.g. the
+    word "country" in a question pulls 'Country - Wikipedia' instead of the actual answer), so
+    we ask a small/fast model to distill the question into search keywords. Falls back to the
+    raw question if the helper model is unavailable or rate-limited — never raises.
+
+    HISTORY-AWARE: a follow-up question must be rewritten WITH the conversation, or its references
+    can't be resolved and the search goes to the wrong topic entirely. Asked 'can you list the
+    number of models' after a question about Groq, a history-blind rewrite produces the bare word
+    'models' and the scraper returns junk — Wikipedia 'Number', fashion supermodels, dictionary
+    entries — never Groq's catalog. Prior turns are given to the helper so the query carries over
+    the subject and stands alone without the conversation."""
+    q = (question or "").strip()
+    if not q or model_key not in MODELS:
+        return q
+    msgs = [
+        {"role": "system", "content":
+            "Rewrite the user's LATEST question as ONE concise, SELF-CONTAINED web-search query "
+            "of 3-8 words. Use the earlier conversation (if any) to resolve references like 'the "
+            "models', 'it', 'that', 'them' and to carry over the essential subject and proper "
+            "nouns, so the query makes sense on its own without the conversation. Keep proper "
+            "nouns, names, dates and numbers; drop filler and question words. Reply with ONLY the "
+            "query — no quotes, no label, no trailing punctuation."},
+    ]
+    htext = _history_text(history)
+    if htext:
+        msgs.append({"role": "user", "content": htext})
+    msgs.append({"role": "user", "content": "Latest question: " + q})
+    res = call_model(model_key, msgs, temperature=0.0, max_tokens=40)
+    if not res.ok or not (res.text or "").strip():
+        return q
+    sq = res.text.strip().splitlines()[0].strip().strip('"').strip("'").strip()
+    sq = re.sub(r"^(search query|query|search)\s*[:\-]\s*", "", sq, flags=re.I).strip()
+    return sq or q
+
+
+def fetch_page_text(url: str, query: str = "", max_chars: int = FETCH_PAGE_CHARS,
+                    timeout: int = FETCH_TIMEOUT) -> str:
+    """Fetch a URL and extract the most relevant readable text (requests + lxml, no new deps).
+
+    Search *snippets* often omit the actual fact; the real page text usually contains it. We pull
+    paragraphs/list-items/table-rows/headings and float the blocks that overlap the query terms to
+    the front, so the answer lands inside the char budget. Returns "" on any failure — the caller
+    then just relies on the snippet. Never raises."""
+    u = (url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return ""
+    try:
+        import requests
+        from lxml import html as lxml_html
+    except Exception:
+        return ""
+    try:
+        resp = requests.get(
+            u, timeout=timeout, allow_redirects=True,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; LLMCouncil/1.0)"},
+        )
+        ctype = resp.headers.get("content-type", "").lower()
+        if resp.status_code != 200 or ("html" not in ctype and "text" not in ctype):
+            return ""
+        doc = lxml_html.fromstring(resp.content[:3_000_000])  # cap parse size
+    except Exception as e:
+        log.warning("page fetch failed for %s (%s).", u[:80], e)
+        return ""
+
+    for bad in doc.xpath("//script|//style|//noscript|//template|//svg"):
+        parent = bad.getparent()
+        if parent is not None:
+            parent.remove(bad)
+
+    blocks: List[str] = []
+    seen = set()
+    for el in doc.xpath("//p|//li|//tr|//h1|//h2|//h3"):
+        t = re.sub(r"\s+", " ", el.text_content() or "").strip()
+        if len(t) >= 40 and t not in seen:
+            seen.add(t)
+            blocks.append(t)
+    if not blocks:
+        return re.sub(r"\s+", " ", doc.text_content() or "").strip()[:max_chars]
+
+    terms = [w for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) > 2]
+
+    def relevance(b: str) -> int:
+        bl = b.lower()
+        return sum(bl.count(w) for w in terms)
+
+    # Float the most query-relevant blocks to the front so a buried fact survives truncation —
+    # but CAP that to ~a third of the budget so relevance-matching PROSE can't crowd out structured
+    # data. A model/price table's rows ("openai/gpt-oss-120b  $0.15 input  250K TPM ...") contain
+    # none of the query words, so unbounded relevance ranking sinks the whole table below
+    # paragraphs that merely repeat "models"/"Groq" and the table never survives the cut. The
+    # rest of the budget is filled in document order, which keeps tables/lists (usually near the
+    # top of the page) intact.
+    out: List[str] = []
+    total = 0
+    picked = set()
+    relevance_budget = max_chars // 3
+    if terms:
+        for b in sorted(blocks, key=relevance, reverse=True):
+            if relevance(b) == 0 or total >= relevance_budget:
+                break
+            if b in picked:
+                continue
+            picked.add(b)
+            out.append(b)
+            total += len(b)
+    for b in blocks:  # fill the remaining budget in document order (keeps tables/lists intact)
+        if total >= max_chars:
+            break
+        if b in picked:
+            continue
+        if total + len(b) > max_chars:
+            b = b[: max(0, max_chars - total)]
+        if b:
+            out.append(b)
+            total += len(b)
+    return "\n".join(out).strip()
+
+
+def enrich_results_with_pages(results: List[Dict[str, str]], query: str = "",
+                              top_n: int = FETCH_TOP_N) -> List[Dict[str, str]]:
+    """Attach extracted page text (key "page") to the top-N results, fetched concurrently. Best
+    effort: results whose fetch fails are left snippet-only. Returns the same list."""
+    targets = [r for r in results[:top_n] if r.get("url")]
+    if not targets:
+        return results
+    with ThreadPoolExecutor(max_workers=min(len(targets), MAX_CONCURRENCY)) as ex:
+        futs = {ex.submit(fetch_page_text, r["url"], query): r for r in targets}
+        for fut in as_completed(futs):
+            try:
+                txt = fut.result()
+            except Exception:
+                txt = ""
+            if txt:
+                futs[fut]["page"] = txt
+    return results
+
+
 def _format_search_context(results: List[Dict[str, str]]) -> str:
     if not results:
         return ""
-    lines = ["Web search results you MAY use as context (they may or may not be relevant):"]
+    today = datetime.date.today().strftime("%A, %d %B %Y")
+    lines = [
+        "Today's date is %s." % today,
+        "The following are web-search results retrieved moments ago. They are CURRENT: when a "
+        "result actually addresses the question, treat it as accurate and up to date — it "
+        "describes something that HAS already happened — so answer from it directly, reference the "
+        "relevant source number(s), and do NOT say the event is in the future, hasn't occurred "
+        "yet, or is beyond your knowledge cutoff. IMPORTANT: check first that the results are "
+        "on-topic. Search is imperfect and sometimes returns irrelevant pages — a different "
+        "subject that merely shares a word. If the results do not address THIS question, ignore "
+        "them and answer from your own knowledge; do not force an answer out of unrelated results "
+        "or report what the results are 'about'.",
+        "",
+        "Web-search results:",
+    ]
     for i, r in enumerate(results, 1):
-        lines.append("[%d] %s\n%s\n(%s)" % (i, r.get("title", ""), r.get("snippet", ""), r.get("url", "")))
+        block = "[%d] %s\n%s\n(%s)" % (i, r.get("title", ""), r.get("snippet", ""), r.get("url", ""))
+        page = (r.get("page") or "").strip()
+        if page:
+            block += "\nPage excerpt:\n" + page
+        lines.append(block)
     return "\n".join(lines)
 
 
 # =============================================================================================
 # Stage 1 — independent answers
 # =============================================================================================
-def _stage1_messages(question: str, search_results: Optional[List[Dict[str, str]]]) -> List[Dict[str, str]]:
+def _trim_answer(text: str, max_chars: int = HISTORY_ANSWER_CHARS) -> str:
+    t = (text or "").strip()
+    return (t[:max_chars].rstrip() + " …[truncated]") if len(t) > max_chars else t
+
+
+def _history_chat_messages(history: Optional[List[Dict[str, str]]],
+                           max_turns: int = HISTORY_MAX_TURNS) -> List[Dict[str, str]]:
+    """Prior conversation turns as alternating user/assistant chat messages (oldest first). Each
+    turn is {"question": ..., "answer": ...} where answer is the council's prior final answer."""
+    msgs: List[Dict[str, str]] = []
+    for turn in (history or [])[-max_turns:]:
+        q = (turn.get("question") or "").strip()
+        if not q:
+            continue
+        msgs.append({"role": "user", "content": q})
+        a = _trim_answer(turn.get("answer", ""))
+        if a:
+            msgs.append({"role": "assistant", "content": a})
+    return msgs
+
+
+def _history_text(history: Optional[List[Dict[str, str]]],
+                  max_turns: int = HISTORY_MAX_TURNS) -> str:
+    """Prior conversation as a compact text block (for prompts built as one user message)."""
+    turns = [t for t in (history or []) if (t.get("question") or "").strip()][-max_turns:]
+    if not turns:
+        return ""
+    out = ["Conversation so far (earlier turns, for context; most recent last):"]
+    for t in turns:
+        out.append("\nUser: %s" % t["question"].strip())
+        out.append("Council: %s" % (_trim_answer(t.get("answer", "")) or "(no answer)"))
+    return "\n".join(out)
+
+
+def _stage1_messages(question: str, search_results: Optional[List[Dict[str, str]]],
+                     history: Optional[List[Dict[str, str]]] = None) -> List[Dict[str, str]]:
     user = ""
     ctx = _format_search_context(search_results or [])
     if ctx:
         user += ctx + "\n\n"
     user += "Question: " + question
-    return [{"role": "system", "content": STAGE1_SYSTEM}, {"role": "user", "content": user}]
+    return [{"role": "system", "content": STAGE1_SYSTEM},
+            *_history_chat_messages(history),
+            {"role": "user", "content": user}]
 
 
 def independent_answer(model_key: str, question: str,
                        search_results: Optional[List[Dict[str, str]]] = None,
-                       max_tokens: int = ANSWER_MAX_TOKENS) -> Stage1Answer:
+                       max_tokens: int = ANSWER_MAX_TOKENS,
+                       history: Optional[List[Dict[str, str]]] = None) -> Stage1Answer:
     """One model's independent answer. Reused by Stage 1 AND by eval conditions (a)/(c)."""
     cfg = MODELS[model_key]
-    r = call_model(model_key, _stage1_messages(question, search_results), max_tokens=max_tokens)
+    r = call_model(model_key, _stage1_messages(question, search_results, history), max_tokens=max_tokens)
     return Stage1Answer(
         model_key=model_key, label=cfg["label"], family=cfg["family"],
         answer=r.text, ok=r.ok, latency=r.latency,
@@ -458,7 +788,7 @@ def independent_answer(model_key: str, question: str,
 def _format_anon_blocks(answers: List[Stage1Answer], labels: List[str]) -> str:
     blocks = []
     for lab, a in zip(labels, answers):
-        blocks.append("Response %s:\n%s" % (lab, a.answer.strip()))
+        blocks.append("Response %s:\n%s" % (lab, _trim_answer(a.answer, ANSWER_CONTEXT_CHARS)))
     return "\n\n".join(blocks)
 
 
@@ -554,10 +884,19 @@ def borda(reviews: List[Stage2Review], anon_map: Dict[str, str],
 # =============================================================================================
 def _chairman_messages(question: str, answers: List[Stage1Answer], labels: List[str],
                        reviews: List[Stage2Review], combined: List[Tuple[str, float]],
-                       anon_map: Dict[str, str]) -> List[Dict[str, str]]:
-    parts = ["Question:\n%s\n" % question, "Independent answers from the council (anonymized):"]
+                       anon_map: Dict[str, str],
+                       search_results: Optional[List[Dict[str, str]]] = None,
+                       history: Optional[List[Dict[str, str]]] = None) -> List[Dict[str, str]]:
+    parts: List[str] = []
+    ctx = _format_search_context(search_results or [])
+    if ctx:
+        parts.append(ctx + "\n")
+    htext = _history_text(history)
+    if htext:
+        parts.append(htext + "\n")
+    parts += ["Question:\n%s\n" % question, "Independent answers from the council (anonymized):"]
     for lab, a in zip(labels, answers):
-        parts.append("\n[%s]\n%s" % (lab, a.answer.strip()))
+        parts.append("\n[%s]\n%s" % (lab, _trim_answer(a.answer, ANSWER_CONTEXT_CHARS)))
 
     model_to_label = {v: k for k, v in anon_map.items()}
     if combined:
@@ -569,12 +908,18 @@ def _chairman_messages(question: str, answers: List[Stage1Answer], labels: List[
     if crits:
         parts.append("\nPeer reviews / critiques:")
         for i, r in enumerate(crits, 1):
-            parts.append("- Reviewer %d: %s" % (i, r.raw.strip()))
+            parts.append("- Reviewer %d: %s" % (i, _trim_answer(r.raw, REVIEW_CONTEXT_CHARS)))
 
-    parts.append(
-        "\nNow synthesize the single best final answer to the question. Weigh the answers using "
-        "the peer ranking and your own judgment."
-    )
+    synth = ("\nNow write the final answer to the user's question, weighing the answers above and "
+             "the peer ranking with your own judgment. Address the user directly and do NOT refer "
+             "to the responses, the ranking, or the council in your answer.")
+    if search_results:
+        synth += (" Use the web-search results above as your up-to-date source WHEN they are "
+                  "relevant — base your answer on them and on any member answer that used them, and "
+                  "do NOT answer 'unknown' or claim the event hasn't happened when the results "
+                  "contain the answer. But if the results are off-topic and do not address the "
+                  "question, ignore them rather than reporting what they are about.")
+    parts.append(synth)
     return [{"role": "system", "content": CHAIRMAN_SYSTEM},
             {"role": "user", "content": "\n".join(parts)}]
 
@@ -602,9 +947,13 @@ def resolve_council(preset_or_keys) -> List[str]:
 
 
 def run_council_stream(question: str, council_keys: List[str], chairman_key: str = CHAIRMAN_KEY,
-                       use_search: bool = True, preset: str = "custom") -> Iterator[Dict[str, Any]]:
+                       use_search: bool = True, preset: str = "custom",
+                       history: Optional[List[Dict[str, str]]] = None) -> Iterator[Dict[str, Any]]:
     """Run the full pipeline, yielding event dicts as each piece completes so a UI can reveal
     stages progressively. The final event is {"type": "result", "result": CouncilResult}.
+
+    `history` is the prior conversation as a list of {"question", "answer"} turns (oldest first);
+    it is fed to Stage 1 and the chairman so follow-up questions are answered in context.
 
     Event types: search_start, search_done, stage1_start, stage1_answer, stage1_done,
     stage2_start, stage2_review, stage2_done, stage2_skipped, stage3_start, stage3_done, result.
@@ -615,15 +964,19 @@ def run_council_stream(question: str, council_keys: List[str], chairman_key: str
     # ---- optional shared web-search grounding (identical context for everyone) ----
     search_results: List[Dict[str, str]] = []
     if use_search:
-        yield {"type": "search_start", "query": question}
-        search_results = web_search(question, SEARCH_RESULTS)
-        yield {"type": "search_done", "results": search_results}
+        search_q = search_query_for(question, history=history)
+        yield {"type": "search_start", "query": search_q}
+        search_results = web_search(search_q, SEARCH_RESULTS)
+        if FETCH_PAGES:
+            search_results = enrich_results_with_pages(search_results, search_q)
+        yield {"type": "search_done", "results": search_results, "query": search_q}
 
     # ---- Stage 1: independent answers, in parallel ----
     yield {"type": "stage1_start", "models": council_keys}
     stage1_by_key: Dict[str, Stage1Answer] = {}
     with ThreadPoolExecutor(max_workers=MAX_CONCURRENCY) as ex:
-        futs = {ex.submit(independent_answer, k, question, search_results): k for k in council_keys}
+        futs = {ex.submit(independent_answer, k, question, search_results,
+                          ANSWER_MAX_TOKENS, history): k for k in council_keys}
         for fut in as_completed(futs):
             k = futs[fut]
             try:
@@ -667,7 +1020,8 @@ def run_council_stream(question: str, council_keys: List[str], chairman_key: str
     yield {"type": "stage3_start", "chairman": chairman_key}
     if ok_answers:
         cr = call_model(chairman_key,
-                        _chairman_messages(question, shuffled, labels, stage2, combined, anon_map),
+                        _chairman_messages(question, shuffled, labels, stage2, combined, anon_map,
+                                           search_results, history),
                         max_tokens=CHAIR_MAX_TOKENS)
     else:
         cr = CallResult("", False, 0.0, 0, 0, error="No successful Stage-1 answers to synthesize.")
