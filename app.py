@@ -71,6 +71,15 @@ BRAND_SVG = ('<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke
 SPARK_SVG = ('<svg width="13" height="13" viewBox="0 0 24 24" fill="#4f46e5">'
              '<path d="M12 2l1.9 5.6L19.5 9.5 13.9 11.4 12 17l-1.9-5.6L4.5 9.5l5.6-1.9z"/>'
              '<path d="M19 14l.9 2.6L22.5 17.5 19.9 18.4 19 21l-.9-2.6L15.5 17.5l2.6-.9z" opacity=".55"/></svg>')
+# Info glyph for the AI-generated-content disclaimer.
+INFO_SVG = ('<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#8a8c9b" '
+            'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'
+            '<circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 7.5h.01"/></svg>')
+
+# Shared disclaimer copy — one source of truth so the header note and footer never drift apart.
+DISCLAIMER_TEXT = ("Responses are AI-generated, may be inaccurate or incomplete, and are provided "
+                   "for informational purposes only — not professional (medical, legal, or "
+                   "financial) advice. Verify anything important independently.")
 
 
 @st.cache_resource
@@ -346,9 +355,18 @@ def inject_css():
             box-shadow:0 2px 4px rgba(10,102,194,.3), 0 14px 26px rgba(10,102,194,.3); }
         .cc-btn:active{ transform:scale(.98); }
 
+        /* ============================ AI DISCLAIMER ============================ */
+        .ai-note{ display:flex; align-items:flex-start; gap:9px; margin:0 2px 20px;
+            padding:10px 14px; border:1px solid var(--border-2); border-radius:var(--r-md);
+            background:var(--surface-2); color:var(--ink-2); font-size:12px; line-height:1.55;
+            box-shadow:var(--sh-xs); animation:fadeIn var(--dur-3) var(--eo) both; }
+        .ai-note svg{ flex:none; margin-top:1px; }
+
         /* ============================ FOOTER ============================ */
         .footer{ margin-top:38px; padding-top:18px; border-top:1px solid var(--border); text-align:center;
             color:var(--ink-3); font-size:12px; }
+        .footer-disc{ max-width:700px; margin:0 auto 12px; color:var(--ink-3);
+            font-size:11.5px; line-height:1.55; }
         .footer a{ color:var(--accent-600); text-decoration:none; font-weight:600;
             transition:color var(--dur-1) var(--eo); }
         .footer a:hover{ color:var(--accent-700); text-decoration:underline; text-underline-offset:3px; }
@@ -548,7 +566,7 @@ def render_view(view: dict):
 # =============================================================================================
 # Live streaming run with progressive reveal
 # =============================================================================================
-def stream_run(question: str, council_keys, chairman_key, use_search, preset):
+def stream_run(question: str, council_keys, chairman_key, use_search, preset, history=None):
     final_ph = st.empty()      # final answer / contact card pinned ABOVE the stages
     stages_ph = st.empty()
     k2l = {k: MODELS.get(k, {}).get("label", k) for k in ALL_KEYS}
@@ -569,7 +587,8 @@ def stream_run(question: str, council_keys, chairman_key, use_search, preset):
 
     status = st.status("Convening the council…", expanded=True)
     result = None
-    for ev in council.run_council_stream(question, council_keys, chairman_key, use_search, preset):
+    for ev in council.run_council_stream(question, council_keys, chairman_key, use_search, preset,
+                                         history=history):
         t = ev["type"]
         if t == "search_start":
             status.update(label="Searching the web for shared context…")
@@ -669,11 +688,31 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+# Always-visible AI disclaimer — sits above both tabs so it shows the moment the app loads.
+st.markdown('<div class="ai-note">%s<div>%s</div></div>' % (INFO_SVG, DISCLAIMER_TEXT),
+            unsafe_allow_html=True)
+
 tab_council, tab_history = st.tabs(["Council", "History"])
 
 with tab_council:
-    typed = st.chat_input("Ask the council a question…")
+    # The conversation thread for this session: a list of {"question", "view"} turns.
+    convo = st.session_state.setdefault("conversation", [])
+
+    if convo:
+        hc1, hc2 = st.columns([5, 1])
+        hc1.caption("Conversation · %d turn%s — follow-ups use the thread below as context."
+                    % (len(convo), "" if len(convo) == 1 else "s"))
+        if hc2.button("New chat", use_container_width=True, help="Clear the conversation context"):
+            st.session_state["conversation"] = []
+            st.rerun()
+
+    typed = st.chat_input("Ask the council…  (follow-ups continue this conversation)")
     question = typed or st.session_state.pop("example_q", None)
+
+    # Render the conversation so far (oldest first); the live run for a new question appends below.
+    for turn in convo:
+        render_view(turn["view"])
+        st.divider()
 
     if question:
         if not council_keys:
@@ -681,23 +720,26 @@ with tab_council:
         elif not service_ready:
             render_contact_card(st.container(), "unavailable")
         else:
-            res = stream_run(question, list(council_keys), chairman_key, use_search, preset)
+            history = [{"question": t["question"], "answer": t["view"].get("final_answer", "")}
+                       for t in convo]
+            res = stream_run(question, list(council_keys), chairman_key, use_search, preset,
+                             history=history)
             if res is not None and res.chairman_ok:
                 try:
-                    run_id = storage.save_run(res)
-                    st.session_state["last_result_view"] = view_from_result(res)
-                    st.toast("Saved run #%d to history" % run_id)
+                    storage.save_run(res)
+                    convo.append({"question": question, "view": view_from_result(res)})
+                    st.session_state["conversation"] = convo
+                    st.toast("Answer ready ✓")
                 except Exception as e:
                     st.warning("Could not save run: %s" % e)
-    elif "last_result_view" in st.session_state:
-        st.caption("Most recent run — ask another question above to start again.")
-        render_view(st.session_state["last_result_view"])
-    else:
+    elif not convo:
         with st.container(border=True):
             st.markdown('<div class="eyebrow">%s Get started</div>'
                         '<div class="muted" style="margin-bottom:14px">Pick a preset and chairman in the '
-                        'sidebar, then ask a question. The default <b style="color:var(--ink)">Diverse</b> '
-                        'council spans three model families. Try one of these:</div>' % SPARK_SVG,
+                        'sidebar, then ask a question. Follow-up questions continue the same '
+                        'conversation, so the council remembers what was already said. The default '
+                        '<b style="color:var(--ink)">Diverse</b> council spans three model families. '
+                        'Try one of these:</div>' % SPARK_SVG,
                         unsafe_allow_html=True)
             cols = st.columns(len(EXAMPLES))
             for i, ex in enumerate(EXAMPLES):
@@ -706,22 +748,25 @@ with tab_council:
                     st.rerun()
 
 with tab_history:
-    runs = storage.list_runs(limit=100)
-    if not runs:
-        st.caption("No runs yet — ask the council something on the Council tab.")
+    # Session-private history: scoped to THIS browser session only, never the shared DB — so
+    # users on a multi-user deployment never see each other's runs.
+    convo = st.session_state.get("conversation", [])
+    st.caption("Your **session history** — private to this browser session and not shared with "
+               "other users. It clears on reload or **New chat**.")
+    if not convo:
+        st.caption("No questions yet this session — ask the council on the Council tab.")
     else:
-        labels = ["#%d · %s · [%s] %s" % (
-            r["id"], (r.get("created_at") or "")[:19], r.get("preset") or "?",
-            (r["question"][:70] + "…") if len(r["question"]) > 70 else r["question"],
-        ) for r in runs]
-        pick = st.selectbox("Past runs", list(range(len(runs))), format_func=lambda i: labels[i])
-        detail = storage.get_run(runs[pick]["id"])
-        if detail:
-            render_view(view_from_db(detail))
+        labels = ["#%d · %s" % (
+            i + 1, (t["question"][:80] + "…") if len(t["question"]) > 80 else t["question"],
+        ) for i, t in enumerate(convo)]
+        pick = st.selectbox("This session's questions", list(range(len(convo))),
+                            format_func=lambda i: labels[i], index=len(convo) - 1)
+        render_view(convo[pick]["view"])
 
 st.markdown(
-    '<div class="footer">Built by <a href="%s" target="_blank" rel="noopener">%s</a>'
+    '<div class="footer"><div class="footer-disc">%s</div>'
+    'Built by <a href="%s" target="_blank" rel="noopener">%s</a>'
     ' · LLM Council — a diversity experiment in open-weight model ensembles</div>'
-    % (CONTACT_LINKEDIN, CONTACT_NAME),
+    % (DISCLAIMER_TEXT, CONTACT_LINKEDIN, CONTACT_NAME),
     unsafe_allow_html=True,
 )
